@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# ============================================================
+#  Block Anthropic Claude - One-Click Universal Installer
+#  一键屏蔽 Anthropic Claude 全部扫描 / 访问 / 跳转来源
+#  适配所有 Linux 发行版 + 宝塔面板，自动安装，不影响正常用户
+#
+#  Usage:  curl -fsSL <url> | sudo bash
+#          sudo bash block-anthropic.sh [--uninstall]
+#
+#  License: MIT-NC (MIT + NonCommercial)
+#  Copyright (c) 2026 Icy Network
+#  Permission is hereby granted, free of charge, to any person
+#  obtaining a copy of this software, to use, copy, modify and
+#  distribute it for NON-COMMERCIAL purposes only, subject to
+#  including this copyright and permission notice in all copies.
+#  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+#
+#  他们在站长不知情的情况下爬取我们的知识拿去训练，
+#  这对开源圈是非常不道德的。这个脚本就是我们的态度。
+# ============================================================
+set -u
+
+UA_PATTERN='ClaudeBot|anthropic-ai|Claude-Web|Claude-User|Claude-SearchBot'
+REFERER_PATTERN='claude\.ai|anthropic\.com'
+BLOCK_DIR="/var/www/block-page"
+MARKER="# block-anthropic (MIT-NC)"
+BACKUP_DIR="/root/.block-anthropic-backup-$(date +%Y%m%d%H%M%S)"
+
+BLOCK_PAGE_HTML='<!DOCTYPE html><html><head><meta charset="utf-8"><title>403 Forbidden</title><style>body{background:#0d0d0d;color:#eee;font-family:monospace;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center}h1{font-size:4em;color:#ff4444}p{font-size:1.2em;color:#aaa}</style></head><body><div><h1>FUCK ANTHROPIC</h1><p>You crawled our knowledge without asking.<br>Now you get nothing. 403.</p><p>- Open Source Community</p></div></body></html>'
+
+[ "$(id -u)" -ne 0 ] && { echo "[!] 请用 root / sudo 运行"; exit 1; }
+
+# ---------------- 卸载 ----------------
+if [ "${1:-}" = "--uninstall" ]; then
+    echo "[*] 卸载中..."
+    rm -f /etc/nginx/conf.d/block-anthropic.conf \
+          /www/server/nginx/conf/block-anthropic.conf \
+          /etc/apache2/conf-available/block-anthropic.conf \
+          /etc/httpd/conf.d/block-anthropic.conf
+    for f in $(grep -rl "$MARKER" /etc/nginx /www/server/panel/vhost /etc/apache2 /etc/httpd 2>/dev/null); do
+        sed -i "/$MARKER/d; /block_claude/d" "$f"
+    done
+    nginx -t 2>/dev/null && (systemctl reload nginx 2>/dev/null || /etc/init.d/nginx reload 2>/dev/null || nginx -s reload 2>/dev/null)
+    systemctl reload apache2 2>/dev/null; systemctl reload httpd 2>/dev/null
+    echo "[✓] 已卸载，恢复正常。"
+    exit 0
+fi
+
+mkdir -p "$BLOCK_DIR" "$BACKUP_DIR"
+printf '%s' "$BLOCK_PAGE_HTML" > "$BLOCK_DIR/403.html"
+echo "[*] 拦截页已生成: $BLOCK_DIR/403.html"
+echo "[*] 配置备份目录: $BACKUP_DIR"
+
+INSTALLED=0
+
+# ---------------- Nginx（含宝塔） ----------------
+NGINX_BIN="$(command -v nginx || echo /www/server/nginx/sbin/nginx)"
+if [ -x "$NGINX_BIN" ]; then
+    echo "[+] 检测到 Nginx: $NGINX_BIN"
+    # 找主配置 include 的 conf.d 目录
+    NGINX_PREFIX="$($NGINX_BIN -V 2>&1 | grep -oE 'prefix=[^ ]+' | cut -d= -f2)"
+    MAP_CONF=""
+    for d in /etc/nginx/conf.d "${NGINX_PREFIX}conf" /www/server/nginx/conf; do
+        [ -d "$d" ] && { MAP_CONF="$d/block-anthropic.conf"; break; }
+    done
+    cat > "$MAP_CONF" <<EOF
+$MARKER
+map \$http_user_agent \$block_claude_ua {
+    default 0;
+    "~*($UA_PATTERN)" 1;
+}
+map \$http_referer \$block_claude_ref {
+    default 0;
+    "~*($REFERER_PATTERN)" 1;
+}
+EOF
+    # 宝塔主配置若未 include 该文件，自动补上
+    MAIN_CONF="$($NGINX_BIN -t 2>&1 | grep -oE '/[^ ]*nginx\.conf' | head -1)"
+    if [ -n "$MAIN_CONF" ] && ! grep -q "block-anthropic.conf" "$MAIN_CONF"; then
+        cp "$MAIN_CONF" "$BACKUP_DIR/"
+        awk -v inc="    include $MAP_CONF; $MARKER" '/^[[:space:]]*http[[:space:]]*\{?[[:space:]]*$/ && !done {print; if ($0 !~ /\{/) {getline; print} print inc; done=1; next} {print}' "$MAIN_CONF" > "$MAIN_CONF.tmp" && mv "$MAIN_CONF.tmp" "$MAIN_CONF"
+    fi
+    # 自动注入所有站点 server 块（宝塔 vhost + 标准 sites-enabled/conf.d）
+    SNIPPET="    if (\$block_claude_ua) { return 403; } $MARKER
+    if (\$block_claude_ref) { return 403; } $MARKER
+    error_page 403 /403.html; $MARKER
+    location = /403.html { root $BLOCK_DIR; internal; } $MARKER"
+    for f in /www/server/panel/vhost/nginx/*.conf /etc/nginx/sites-enabled/* /etc/nginx/conf.d/*.conf; do
+        [ -f "$f" ] || continue
+        case "$f" in *block-anthropic.conf) continue;; esac
+        grep -q "server[[:space:]]*{" "$f" || continue
+        grep -q "$MARKER" "$f" && continue
+        cp "$f" "$BACKUP_DIR/"
+        awk -v snip="$SNIPPET" '
+            /server[[:space:]]*{/ && !done { print; print snip; done=1; next }
+            { print }' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+        echo "    已注入站点: $f"
+    done
+    if $NGINX_BIN -t 2>/dev/null; then
+        systemctl reload nginx 2>/dev/null || /etc/init.d/nginx reload 2>/dev/null || $NGINX_BIN -s reload 2>/dev/null
+        echo "[✓] Nginx 拦截生效"
+        INSTALLED=1
+    else
+        echo "[!] Nginx 配置测试失败，正在回滚..."
+        for bf in "$BACKUP_DIR"/*.conf; do
+            bn="$(basename "$bf")"
+            [ "$bn" = "nginx.conf" ] && continue
+            [ -f "/www/server/panel/vhost/nginx/$bn" ] && cp "$bf" "/www/server/panel/vhost/nginx/$bn"
+            [ -f "/etc/nginx/sites-enabled/$bn" ] && cp "$bf" "/etc/nginx/sites-enabled/$bn"
+        done
+        [ -f "$BACKUP_DIR/nginx.conf" ] && [ -n "$MAIN_CONF" ] && cp "$BACKUP_DIR/nginx.conf" "$MAIN_CONF"
+        $NGINX_BIN -t 2>/dev/null && $NGINX_BIN -s reload 2>/dev/null
+        echo "[!] 已回滚，未影响正常服务。请把 nginx -t 输出发给作者。"
+    fi
+fi
+
+# ---------------- Apache ----------------
+if command -v apache2 >/dev/null 2>&1 || command -v httpd >/dev/null 2>&1; then
+    echo "[+] 检测到 Apache"
+    APACHE_DIR="/etc/apache2/conf-available"; [ -d "$APACHE_DIR" ] || APACHE_DIR="/etc/httpd/conf.d"
+    cat > "$APACHE_DIR/block-anthropic.conf" <<EOF
+$MARKER
+RewriteEngine On
+RewriteCond %{HTTP_USER_AGENT} ($UA_PATTERN) [NC,OR]
+RewriteCond %{HTTP_REFERER} ($REFERER_PATTERN) [NC]
+RewriteRule .* - [F,L]
+ErrorDocument 403 /403.html
+Alias /403.html $BLOCK_DIR/403.html
+EOF
+    command -v a2enconf >/dev/null 2>&1 && a2enconf block-anthropic >/dev/null 2>&1
+    command -v a2enmod  >/dev/null 2>&1 && a2enmod rewrite >/dev/null 2>&1
+    systemctl reload apache2 2>/dev/null || systemctl reload httpd 2>/dev/null || service apache2 reload 2>/dev/null
+    echo "[✓] Apache 拦截生效"
+    INSTALLED=1
+fi
+
+# ---------------- Caddy ----------------
+if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ]; then
+    echo "[+] 检测到 Caddy"
+    cp /etc/caddy/Caddyfile "$BACKUP_DIR/"
+    cat >> /etc/caddy/Caddyfile <<EOF
+
+$MARKER
+(claude-block) {
+    @claude {
+        header User-Agent *ClaudeBot*
+        header User-Agent *anthropic-ai*
+        header User-Agent *Claude-Web*
+        header User-Agent *Claude-User*
+        header Referer *claude.ai*
+        header Referer *anthropic.com*
+    }
+    respond @claude "FUCK ANTHROPIC - You crawled our knowledge without asking. 403." 403
+}
+EOF
+    echo "    已写入 (claude-block) 片段，在每个站点块里加一行 import claude-block 即可"
+    systemctl reload caddy 2>/dev/null || caddy reload --config /etc/caddy/Caddyfile 2>/dev/null
+    INSTALLED=1
+fi
+
+# ---------------- robots.txt（自动找所有网站根目录） ----------------
+for ROOT in /var/www/html /var/www /usr/share/nginx/html /srv/www /www/wwwroot/*; do
+    [ -d "$ROOT" ] || continue
+    grep -q "ClaudeBot" "$ROOT/robots.txt" 2>/dev/null && continue
+    cat >> "$ROOT/robots.txt" <<'EOF'
+
+# Block Anthropic Claude (MIT-NC)
+User-agent: ClaudeBot
+Disallow: /
+User-agent: anthropic-ai
+Disallow: /
+User-agent: Claude-Web
+Disallow: /
+User-agent: Claude-User
+Disallow: /
+User-agent: Claude-SearchBot
+Disallow: /
+EOF
+    echo "[+] robots.txt 已更新: $ROOT/robots.txt"
+done
+
+if [ "$INSTALLED" -eq 1 ]; then
+    echo ""
+    echo "[✓] 全部完成。Claude 扫描 / 访问 / 跳转来源一律 403，正常用户不受任何影响。"
+    echo "    验证: curl -A 'ClaudeBot/1.0' https://你的域名/  应返回 403 拦截页"
+    echo "    卸载: sudo bash block-anthropic.sh --uninstall"
+    echo "    Fuck Anthropic."
+else
+    echo "[!] 未检测到 Nginx/Apache/Caddy，robots.txt 已更新。其他服务器请联系作者适配。"
+fi
