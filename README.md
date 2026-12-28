@@ -25,6 +25,8 @@ sudo bash block-anthropic.sh
 - 拦截页：黑底红字 FUCK ANTHROPIC
 - 自动更新所有网站根目录 robots.txt
 - 正常用户零影响
+- **IP 段封禁**：nftables/iptables 直接 drop Anthropic 官方爬虫 IP 段（data/ips.txt）
+- **Cloudflare 规则**：cloudflare/rule.txt 按 ASN 4167/60808/399358/400243/401551 拦截
 
 ## 卸载
 

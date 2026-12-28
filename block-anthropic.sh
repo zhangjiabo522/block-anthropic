@@ -158,6 +158,32 @@ EOF
     INSTALLED=1
 fi
 
+
+# ---------------- Anthropic IP 段封禁（nftables / iptables） ----------------
+# 数据来源: Anthropic 官方爬虫 IP 清单 + ASN 4167/60808/399358/400243/401551
+ANTHROPIC_IPS_V4="34.152.124.140/32 34.153.21.190/32 34.162.27.34/32 34.162.86.102/32 34.162.90.102/32 34.162.111.78/32 34.162.153.71/32 34.162.191.81/32 34.162.230.222/32 34.186.252.4/32 136.79.143.251/32 136.83.20.215/32 153.61.208.0/20 160.79.104.0/21 209.249.57.0/24 216.73.216.0/22"
+ANTHROPIC_IPS_V6="2607:6bc0::/48 2607:6bc0:11::/48"
+if command -v nft >/dev/null 2>&1; then
+    echo "[+] nftables 封禁 Anthropic IP 段"
+    nft add table inet block_anthropic 2>/dev/null
+    nft delete table inet block_anthropic 2>/dev/null
+    nft -f - <<NFT_EOF
+table inet block_anthropic {
+    set source_ipv4 { type ipv4_addr; flags interval; elements = { $(echo $ANTHROPIC_IPS_V4 | sed 's/ /, /g') } }
+    set source_ipv6 { type ipv6_addr; flags interval; elements = { $(echo $ANTHROPIC_IPS_V6 | sed 's/ /, /g') } }
+    chain input { type filter hook input priority -10; policy accept;
+        ip saddr @source_ipv4 counter drop
+        ip6 saddr @source_ipv6 counter drop }
+}
+NFT_EOF
+    echo "[✓] nftables IP 封禁生效"
+elif command -v iptables >/dev/null 2>&1; then
+    echo "[+] iptables 封禁 Anthropic IP 段"
+    for ip in $ANTHROPIC_IPS_V4; do iptables -C INPUT -s "$ip" -j DROP 2>/dev/null || iptables -I INPUT -s "$ip" -j DROP; done
+    for ip in $ANTHROPIC_IPS_V6; do ip6tables -C INPUT -s "$ip" -j DROP 2>/dev/null || ip6tables -I INPUT -s "$ip" -j DROP 2>/dev/null; done
+    echo "[✓] iptables IP 封禁生效"
+fi
+
 # ---------------- robots.txt（自动找所有网站根目录） ----------------
 for ROOT in /var/www/html /var/www /usr/share/nginx/html /srv/www /www/wwwroot/*; do
     [ -d "$ROOT" ] || continue
