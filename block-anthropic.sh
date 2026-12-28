@@ -114,7 +114,8 @@ EOF
         awk -v inc="    include $MAP_CONF; $MARKER" '/^[[:space:]]*http[[:space:]]*\{?[[:space:]]*$/ && !done {print; if ($0 !~ /\{/) {getline; print} print inc; done=1; next} {print}' "$MAIN_CONF" > "$MAIN_CONF.tmp" && mv "$MAIN_CONF.tmp" "$MAIN_CONF"
     fi
     # 自动注入所有站点 server 块（宝塔 vhost + 标准 sites-enabled/conf.d）
-    SNIPPET="    if (\$block_claude_ua) { return 403; } $MARKER
+    SNIPPET="    if (\$uri = /403.html) { set \$block_claude_ua 0; set \$block_claude_ref 0; } $MARKER
+    if (\$block_claude_ua) { return 403; } $MARKER
     if (\$block_claude_ref) { return 403; } $MARKER
     error_page 403 /403.html; $MARKER
     location = /403.html { root $BLOCK_DIR; internal; } $MARKER"
@@ -198,16 +199,22 @@ if command -v nft >/dev/null 2>&1; then
     echo "[+] nftables 封禁 Anthropic IP 段"
     nft add table inet block_anthropic 2>/dev/null
     nft delete table inet block_anthropic 2>/dev/null
-    nft -f - <<NFT_EOF
+    if nft -f - <<NFT_EOF
 table inet block_anthropic {
     set source_ipv4 { type ipv4_addr; flags interval; elements = { $(echo $ANTHROPIC_IPS_V4 | sed 's/ /, /g') } }
     set source_ipv6 { type ipv6_addr; flags interval; elements = { $(echo $ANTHROPIC_IPS_V6 | sed 's/ /, /g') } }
-    chain input { type filter hook input priority -10; policy accept;
+    chain input {
+        type filter hook input priority -10; policy accept;
         ip saddr @source_ipv4 counter drop
-        ip6 saddr @source_ipv6 counter drop }
+        ip6 saddr @source_ipv6 counter drop
+    }
 }
 NFT_EOF
-    echo "[✓] nftables IP 封禁生效"
+    then
+        echo "[✓] nftables IP 封禁生效"
+    else
+        echo "[!] nftables 规则加载失败，IP 封禁未生效"
+    fi
 elif command -v iptables >/dev/null 2>&1; then
     echo "[+] iptables 封禁 Anthropic IP 段"
     for ip in $ANTHROPIC_IPS_V4; do iptables -C INPUT -s "$ip" -j DROP 2>/dev/null || iptables -I INPUT -s "$ip" -j DROP; done
