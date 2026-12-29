@@ -2,7 +2,7 @@
 # ============================================================
 #  Block Anthropic Claude - One-Click Universal Installer
 #  一键屏蔽 Anthropic Claude 全部扫描 / 访问 / 跳转来源
-#  适配所有 Linux 发行版 + 宝塔面板，自动安装，不影响正常用户
+#  适配所有 Linux 发行版 + 宝塔面板，自动安装。从 Claude 跳转进入的真人访客也会被拒绝，这是预期行为
 #
 #  Usage:  curl -fsSL <url> | sudo bash
 #          sudo bash block-anthropic.sh [--uninstall]
@@ -30,6 +30,10 @@ BLOCK_PAGE_HTML='<!DOCTYPE html><html><head><meta charset="utf-8"><title>403 For
 
 [ "$(id -u)" -ne 0 ] && { echo "[!] 请用 root / sudo 运行"; exit 1; }
 
+# 数据来源: Anthropic 官方爬虫 IP 清单 + ASN 4167/60808/399358/400243/401551
+ANTHROPIC_IPS_V4="34.152.124.140/32 34.153.21.190/32 34.162.27.34/32 34.162.86.102/32 34.162.90.102/32 34.162.111.78/32 34.162.153.71/32 34.162.191.81/32 34.162.230.222/32 34.186.252.4/32 136.79.143.251/32 136.83.20.215/32 153.61.208.0/20 160.79.104.0/21 209.249.57.0/24 216.73.216.0/22 34.162.244.71/32"
+ANTHROPIC_IPS_V6="2607:6bc0::/48 2607:6bc0:11::/48"
+
 # ---------------- 卸载 ----------------
 if [ "${1:-}" = "--uninstall" ]; then
     echo "[*] 卸载中..."
@@ -40,6 +44,35 @@ if [ "${1:-}" = "--uninstall" ]; then
     for f in $(grep -rl "$MARKER" /etc/nginx /www/server/panel/vhost /etc/apache2 /etc/httpd 2>/dev/null); do
         sed -i "/$MARKER/d; /block_claude/d" "$f"
     done
+    # Apache 启用链接
+    command -v a2disconf >/dev/null 2>&1 && a2disconf block-anthropic >/dev/null 2>&1
+    rm -f /etc/apache2/conf-enabled/block-anthropic.conf
+    # Caddy 片段
+    if [ -f /etc/caddy/Caddyfile ]; then
+        sed -i '/# block-anthropic begin/,/# block-anthropic end/d' /etc/caddy/Caddyfile
+        systemctl reload caddy 2>/dev/null || caddy reload --config /etc/caddy/Caddyfile 2>/dev/null || true
+    fi
+    # nftables
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet block_anthropic 2>/dev/null || true
+    fi
+    # iptables / ip6tables
+    if command -v iptables >/dev/null 2>&1; then
+        for ip in $ANTHROPIC_IPS_V4; do
+            while iptables -D INPUT -s "$ip" -j DROP 2>/dev/null; do :; done
+        done
+    fi
+    if command -v ip6tables >/dev/null 2>&1; then
+        for ip in $ANTHROPIC_IPS_V6; do
+            while ip6tables -D INPUT -s "$ip" -j DROP 2>/dev/null; do :; done
+        done
+    fi
+    # robots.txt 托管区块（路径与安装段一致）
+    for root in /var/www/html /var/www /usr/share/nginx/html /srv/www /www/wwwroot/*; do
+        [ -f "$root/robots.txt" ] && sed -i '/# block-anthropic begin/,/# block-anthropic end/d' "$root/robots.txt"
+    done
+    # 拦截页
+    rm -rf "$BLOCK_DIR"
     nginx -t 2>/dev/null && (systemctl reload nginx 2>/dev/null || /etc/init.d/nginx reload 2>/dev/null || nginx -s reload 2>/dev/null)
     systemctl reload apache2 2>/dev/null; systemctl reload httpd 2>/dev/null
     echo "[✓] 已卸载，恢复正常。"
@@ -81,7 +114,8 @@ EOF
         awk -v inc="    include $MAP_CONF; $MARKER" '/^[[:space:]]*http[[:space:]]*\{?[[:space:]]*$/ && !done {print; if ($0 !~ /\{/) {getline; print} print inc; done=1; next} {print}' "$MAIN_CONF" > "$MAIN_CONF.tmp" && mv "$MAIN_CONF.tmp" "$MAIN_CONF"
     fi
     # 自动注入所有站点 server 块（宝塔 vhost + 标准 sites-enabled/conf.d）
-    SNIPPET="    if (\$block_claude_ua) { return 403; } $MARKER
+    SNIPPET="    if (\$uri = /403.html) { set \$block_claude_ua 0; set \$block_claude_ref 0; } $MARKER
+    if (\$block_claude_ua) { return 403; } $MARKER
     if (\$block_claude_ref) { return 403; } $MARKER
     error_page 403 /403.html; $MARKER
     location = /403.html { root $BLOCK_DIR; internal; } $MARKER"
@@ -138,21 +172,22 @@ fi
 if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ]; then
     echo "[+] 检测到 Caddy"
     cp /etc/caddy/Caddyfile "$BACKUP_DIR/"
-    cat >> /etc/caddy/Caddyfile <<EOF
+    if grep -q "# block-anthropic begin" /etc/caddy/Caddyfile; then
+        echo "    Caddy 片段已存在，跳过"
+    else
+        cat >> /etc/caddy/Caddyfile <<EOF
 
-$MARKER
+# block-anthropic begin
 (claude-block) {
-    @claude {
-        header User-Agent *ClaudeBot*
-        header User-Agent *anthropic-ai*
-        header User-Agent *Claude-Web*
-        header User-Agent *Claude-User*
-        header Referer *claude.ai*
-        header Referer *anthropic.com*
-    }
-    respond @claude "FUCK ANTHROPIC - You crawled our knowledge without asking. 403." 403
+    @claude_ua header_regexp User-Agent (?i)($UA_PATTERN)
+    @claude_ref header_regexp Referer (?i)($REFERER_PATTERN)
+
+    respond @claude_ua "FUCK ANTHROPIC - You crawled our knowledge without asking. 403." 403
+    respond @claude_ref "FUCK ANTHROPIC - You crawled our knowledge without asking. 403." 403
 }
+# block-anthropic end
 EOF
+    fi
     echo "    已写入 (claude-block) 片段，在每个站点块里加一行 import claude-block 即可"
     systemctl reload caddy 2>/dev/null || caddy reload --config /etc/caddy/Caddyfile 2>/dev/null
     INSTALLED=1
@@ -160,23 +195,26 @@ fi
 
 
 # ---------------- Anthropic IP 段封禁（nftables / iptables） ----------------
-# 数据来源: Anthropic 官方爬虫 IP 清单 + ASN 4167/60808/399358/400243/401551
-ANTHROPIC_IPS_V4="34.152.124.140/32 34.153.21.190/32 34.162.27.34/32 34.162.86.102/32 34.162.90.102/32 34.162.111.78/32 34.162.153.71/32 34.162.191.81/32 34.162.230.222/32 34.186.252.4/32 136.79.143.251/32 136.83.20.215/32 153.61.208.0/20 160.79.104.0/21 209.249.57.0/24 216.73.216.0/22"
-ANTHROPIC_IPS_V6="2607:6bc0::/48 2607:6bc0:11::/48"
 if command -v nft >/dev/null 2>&1; then
     echo "[+] nftables 封禁 Anthropic IP 段"
     nft add table inet block_anthropic 2>/dev/null
     nft delete table inet block_anthropic 2>/dev/null
-    nft -f - <<NFT_EOF
+    if nft -f - <<NFT_EOF
 table inet block_anthropic {
     set source_ipv4 { type ipv4_addr; flags interval; elements = { $(echo $ANTHROPIC_IPS_V4 | sed 's/ /, /g') } }
     set source_ipv6 { type ipv6_addr; flags interval; elements = { $(echo $ANTHROPIC_IPS_V6 | sed 's/ /, /g') } }
-    chain input { type filter hook input priority -10; policy accept;
+    chain input {
+        type filter hook input priority -10; policy accept;
         ip saddr @source_ipv4 counter drop
-        ip6 saddr @source_ipv6 counter drop }
+        ip6 saddr @source_ipv6 counter drop
+    }
 }
 NFT_EOF
-    echo "[✓] nftables IP 封禁生效"
+    then
+        echo "[✓] nftables IP 封禁生效"
+    else
+        echo "[!] nftables 规则加载失败，IP 封禁未生效"
+    fi
 elif command -v iptables >/dev/null 2>&1; then
     echo "[+] iptables 封禁 Anthropic IP 段"
     for ip in $ANTHROPIC_IPS_V4; do iptables -C INPUT -s "$ip" -j DROP 2>/dev/null || iptables -I INPUT -s "$ip" -j DROP; done
@@ -190,7 +228,7 @@ for ROOT in /var/www/html /var/www /usr/share/nginx/html /srv/www /www/wwwroot/*
     grep -q "ClaudeBot" "$ROOT/robots.txt" 2>/dev/null && continue
     cat >> "$ROOT/robots.txt" <<'EOF'
 
-# Block Anthropic Claude (MIT-NC)
+# block-anthropic begin
 User-agent: ClaudeBot
 Disallow: /
 User-agent: anthropic-ai
@@ -201,13 +239,14 @@ User-agent: Claude-User
 Disallow: /
 User-agent: Claude-SearchBot
 Disallow: /
+# block-anthropic end
 EOF
     echo "[+] robots.txt 已更新: $ROOT/robots.txt"
 done
 
 if [ "$INSTALLED" -eq 1 ]; then
     echo ""
-    echo "[✓] 全部完成。Claude 扫描 / 访问 / 跳转来源一律 403，正常用户不受任何影响。"
+    echo "[✓] 全部完成。Claude 扫描 / 访问 / 跳转来源一律 403，从 Claude 跳转进入的真人访客也会被拒绝。"
     echo "    验证: curl -A 'ClaudeBot/1.0' https://你的域名/  应返回 403 拦截页"
     echo "    卸载: sudo bash block-anthropic.sh --uninstall"
     echo "    Fuck Anthropic."
